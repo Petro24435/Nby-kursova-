@@ -1,0 +1,13 @@
+[Unit]
+Description=RateWatch API (coursework)
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/coursework
+Environment=RATE_LIMIT=30
+ExecStart=/home/ubuntu/coursework/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8001
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

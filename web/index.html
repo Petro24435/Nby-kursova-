@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RateWatch: курси НБУ</title>
+<style>
+  :root {
+    --bg: #eef1f4; --panel: #ffffff; --ink: #1b2733; --muted: #5d6b79;
+    --line: #d5dce3; --accent: #1f5fa8; --good: #1f7a5a; --bad: #b3402a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 16px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+  h1 { margin: 0 0 .25rem; font-size: 1.6rem; }
+  h2 { margin: 2rem 0 .75rem; font-size: 1.15rem; }
+  .muted { color: var(--muted); }
+  .num { font-variant-numeric: tabular-nums; }
+  section, .keybar { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 1rem; }
+  .keybar { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin-top: 1rem; }
+  .keybar input { flex: 1 1 260px; }
+  input, select, button { font: inherit; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 4px; background: #fff; color: var(--ink); }
+  button { background: var(--accent); color: #fff; border-color: var(--accent); cursor: pointer; }
+  button.ghost { background: #fff; color: var(--accent); }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #8db6e6; outline-offset: 1px; }
+  .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; margin-top: 1rem; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: .75rem 1rem; }
+  .tile b { display: block; font-size: 2rem; line-height: 1.1; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  td.r, th.r { text-align: right; }
+  .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+  .msg { margin: .75rem 0 0; min-height: 1.4em; }
+  .msg.err { color: var(--bad); } .msg.ok { color: var(--good); }
+  .reached { color: var(--good); font-weight: 600; } .waiting { color: var(--muted); }
+  .scroll { overflow-x: auto; max-height: 340px; overflow-y: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Курси НБУ і список відстеження</h1>
+  <p class="muted" id="who">Введіть ключ API, щоб почати.</p>
+
+  <div class="keybar">
+    <label for="key">Ключ API</label>
+    <input id="key" type="password" autocomplete="off" placeholder="Вставте ключ">
+    <button id="saveKey">Зберегти ключ</button>
+  </div>
+  <p class="msg" id="msg" role="status"></p>
+
+  <div class="strip" id="strip"></div>
+
+  <h2>Конвертер</h2>
+  <section>
+    <div class="row">
+      <input id="amount" type="number" min="0" step="any" value="100" style="width:7rem" aria-label="Сума">
+      <input id="from" value="USD" size="4" maxlength="3" aria-label="З валюти">
+      <span>у</span>
+      <input id="to" value="UAH" size="4" maxlength="3" aria-label="У валюту">
+      <button id="convertBtn">Конвертувати</button>
+      <strong class="num" id="convOut"></strong>
+    </div>
+  </section>
+
+  <h2>Мій список відстеження</h2>
+  <section>
+    <div class="row">
+      <input id="wCode" placeholder="USD" size="4" maxlength="3" aria-label="Код валюти">
+      <select id="wDir" aria-label="Напрямок">
+        <option value="above">курс вище</option>
+        <option value="below">курс нижче</option>
+      </select>
+      <input id="wTarget" type="number" min="0" step="any" placeholder="Ціль, ₴" style="width:8rem" aria-label="Цільовий курс">
+      <input id="wNote" placeholder="Нотатка" aria-label="Нотатка">
+      <button id="addBtn">Додати</button>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Валюта</th><th>Умова</th><th class="r">Ціль</th><th>Нотатка</th><th>Стан</th><th></th></tr></thead>
+      <tbody id="watchBody"><tr><td colspan="6" class="muted">Список порожній. Додайте першу валюту вище.</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <h2>Усі курси</h2>
+  <section>
+    <div class="scroll"><table>
+      <thead><tr><th>Код</th><th>Назва</th><th class="r">Курс, ₴</th></tr></thead>
+      <tbody id="ratesBody"></tbody>
+    </table></div>
+  </section>
+</main>
+
+<script>
+const API = "https://api.petro-solomchak.politechlinux.webuniverseua.com";
+const $ = (id) => document.getElementById(id);
+
+function say(text, kind) { const m = $("msg"); m.textContent = text; m.className = "msg " + (kind || ""); }
+
+async function call(path, opts = {}) {
+  const key = localStorage.getItem("apikey");
+  if (!key) throw new Error("Спершу збережіть ключ API.");
+  const r = await fetch(API + path, {
+    ...opts,
+    headers: { "X-API-Key": key, "Content-Type": "application/json" },
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401) throw new Error("Ключ не підійшов. Перевірте його й збережіть ще раз.");
+    if (r.status === 429) throw new Error("Забагато запитів. Спробуйте за " + (r.headers.get("Retry-After") || "кілька") + " с.");
+    throw new Error(typeof body.detail === "string" ? body.detail : "Некоректні дані запиту.");
+  }
+  return body;
+}
+
+async function guard(fn) {
+  try { await fn(); } catch (e) { say(e.message, "err"); }
+}
+
+async function loadRates() {
+  const d = await call("/rates");
+  const pick = ["USD", "EUR", "PLN", "GBP"];
+  $("strip").innerHTML = "";
+  for (const code of pick) {
+    const r = d.rates.find((x) => x.code === code);
+    if (!r) continue;
+    const t = document.createElement("div");
+    t.className = "tile";
+    t.innerHTML = `<span class="muted">${code}</span><b class="num">${r.rate.toFixed(2)}</b><span class="muted">${r.date}</span>`;
+    $("strip").appendChild(t);
+  }
+  $("ratesBody").innerHTML = "";
+  for (const r of d.rates) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td></td><td></td><td class="r num"></td>`;
+    tr.children[0].textContent = r.code;
+    tr.children[1].textContent = r.name;
+    tr.children[2].textContent = r.rate.toFixed(4);
+    $("ratesBody").appendChild(tr);
+  }
+  if (d.stale) say("НБУ тимчасово недоступний: показано збережені дані.", "err");
+}
+
+async function loadWatch() {
+  const items = await call("/watchlist");
+  const tb = $("watchBody");
+  tb.innerHTML = "";
+  if (!items.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">Список порожній. Додайте першу валюту вище.</td></tr>';
+    return;
+  }
+  for (const it of items) {
+    const st = await call(`/watchlist/${it.id}/status`).catch(() => null);
+    const tr = document.createElement("tr");
+    for (let i = 0; i < 6; i++) tr.appendChild(document.createElement("td"));
+    tr.children[0].textContent = it.code;
+    tr.children[1].textContent = it.direction === "above" ? "вище" : "нижче";
+    tr.children[2].textContent = it.target; tr.children[2].className = "r num";
+    tr.children[3].textContent = it.note;
+    if (st) {
+      tr.children[4].textContent = st.reached ? `Досягнуто (${st.current})` : `Очікуємо (${st.current})`;
+      tr.children[4].className = st.reached ? "reached" : "waiting";
+    }
+    const del = document.createElement("button");
+    del.className = "ghost"; del.textContent = "Видалити";
+    del.onclick = () => guard(async () => { await call("/watchlist/" + it.id, { method: "DELETE" }); say("Запис видалено.", "ok"); await loadWatch(); });
+    tr.children[5].appendChild(del);
+    tb.appendChild(tr);
+  }
+}
+
+async function loadMe() {
+  const m = await call("/me");
+  $("who").textContent = `Ключ «${m.key_name}»: усього запитів ${m.total_requests}, ще доступно ${m.remaining} з ${m.rate_limit} за ${m.window_seconds} с.`;
+}
+
+async function refreshAll() { await loadRates(); await loadWatch(); await loadMe(); }
+
+$("saveKey").onclick = () => guard(async () => {
+  localStorage.setItem("apikey", $("key").value.trim());
+  $("key").value = "";
+  say("Ключ збережено.", "ok");
+  await refreshAll();
+});
+
+$("convertBtn").onclick = () => guard(async () => {
+  const q = new URLSearchParams({ from: $("from").value, to: $("to").value, amount: $("amount").value });
+  const d = await call("/convert?" + q);
+  $("convOut").textContent = `${d.amount} ${d.from} = ${d.result} ${d.to}`;
+  await loadMe();
+});
+
+$("addBtn").onclick = () => guard(async () => {
+  await call("/watchlist", { method: "POST", body: JSON.stringify({
+    code: $("wCode").value, direction: $("wDir").value,
+    target: parseFloat($("wTarget").value), note: $("wNote").value }) });
+  $("wCode").value = ""; $("wTarget").value = ""; $("wNote").value = "";
+  say("Додано до списку.", "ok");
+  await loadWatch(); await loadMe();
+});
+
+if (localStorage.getItem("apikey")) guard(refreshAll);
+</script>
+</body>
+</html>
