@@ -1,10 +1,10 @@
 """RateWatch API: курси валют НБУ + персональний список відстеження."""
 import os
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -15,7 +15,7 @@ from . import nbu
 from .db import BASE_DIR, db, init_db
 from .security import RATE_LIMIT, WINDOW, remaining, require_key
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ORIGIN = os.environ.get("WEB_ORIGIN", "https://petro-solomchak.politechlinux.webuniverseua.com")
 
 
@@ -34,7 +34,7 @@ def _git_commit():
 GIT_COMMIT = _git_commit()  # читаємо один раз під час запуску
 
 app = FastAPI(title="RateWatch API", version=VERSION,
-              description="Курси валют НБУ і список відстеження. Ключ: заголовок X-API-Key.")
+              description="Курси валют НБУ, статистика, список відстеження і портфель. Ключ: заголовок X-API-Key.")
 init_db()
 
 
@@ -69,6 +69,7 @@ app.add_middleware(  # додано останнім, тож спрацьову�
     allow_origins=[ORIGIN],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["X-API-Key", "Content-Type"],
+    expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "Retry-After"],
 )
 
 
@@ -136,7 +137,7 @@ def one_rate(code: str):
 
 
 @api.get("/rates/{code}/history", summary="Історія курсу за N днів")
-def rate_history(code: str, days: int = Query(7, ge=1, le=31)):
+def rate_history(code: str, days: int = Query(7, ge=1, le=365)):
     data, stale = nbu.history(code, days)
     if not data:
         raise HTTPException(404, f"Немає даних для {code.upper()}")
@@ -232,6 +233,148 @@ def me(key=Depends(require_key)):
         total = c.execute("SELECT COUNT(*) FROM request_log WHERE key_name = ?", (key["name"],)).fetchone()[0]
     return {"key_name": key["name"], "total_requests": total,
             "rate_limit": RATE_LIMIT, "window_seconds": WINDOW, "remaining": remaining(key["id"])}
+
+
+# ---------- Статистика, конвертація в кілька валют, сповіщення, портфель ----------
+
+def chronological(data):
+    """Сортує записи від найстарішого до найновішого (дата НБУ: дд.мм.рррр)."""
+    try:
+        return sorted(data, key=lambda d: datetime.strptime(d["date"], "%d.%m.%Y"))
+    except (KeyError, ValueError):
+        return list(reversed(data))
+
+
+@api.get("/rates/{code}/stats", summary="Статистика курсу за N днів (до 365): мін, макс, середнє, зміна, тренд, ряд для графіка")
+def rate_stats(code: str, days: int = Query(30, ge=2, le=365),
+               vs: str = Query("UAH", min_length=3, max_length=3, description="Валюта, у якій виражаємо курс")):
+    data, stale = nbu.history(code, days)
+    series = chronological(data)
+    vs = vs.upper()
+    if vs != "UAH":
+        # Пара валют: курс code/vs = (UAH за 1 code) / (UAH за 1 vs) у ті самі дати
+        other, stale2 = nbu.history(vs, days)
+        by_date = {d["date"]: d["rate"] for d in other}
+        series = [{"date": d["date"], "rate": d["rate"] / by_date[d["date"]]}
+                  for d in series if d["date"] in by_date]
+        stale = stale or stale2
+    if len(series) < 2:
+        raise HTTPException(404, f"Замало даних для {code.upper()}/{vs}")
+    rates = [d["rate"] for d in series]
+    change = rates[-1] - rates[0]
+    return {
+        "stale": stale, "code": code.upper(), "vs": vs, "days": days, "points": len(rates),
+        "latest": round(rates[-1], 6), "min": round(min(rates), 6), "max": round(max(rates), 6),
+        "average": round(sum(rates) / len(rates), 6),
+        "change": round(change, 6),
+        "change_percent": round(change / rates[0] * 100, 3),
+        "trend": "up" if change > 0 else "down" if change < 0 else "flat",
+        "series": [{"date": d["date"], "rate": round(d["rate"], 6)} for d in series],
+    }
+
+
+@api.get("/convert/multi", summary="Конвертація однієї суми одразу у кілька валют")
+def convert_multi(from_: str = Query(alias="from", min_length=3, max_length=3),
+                  to: str = Query(description="Коди через кому: EUR,PLN,GBP"),
+                  amount: float = Query(gt=0)):
+    m, stale = rate_map()
+    m["UAH"] = {"code": "UAH", "rate": 1.0, "date": None}
+    src = from_.upper()
+    targets = [t.strip().upper() for t in to.split(",") if t.strip()]
+    if not targets or len(targets) > 10:
+        raise HTTPException(422, "Вкажіть від 1 до 10 валют через кому")
+    for c in [src] + targets:
+        if c not in m:
+            raise HTTPException(404, f"Валюту {c} не знайдено")
+    results = {t: round(amount * m[src]["rate"] / m[t]["rate"], 4) for t in targets}
+    return {"stale": stale, "from": src, "amount": amount, "results": results}
+
+
+@api.get("/alerts", summary="Усі записи списку відстеження, де ціль уже досягнуто")
+def alerts(key=Depends(require_key)):
+    m, stale = rate_map()
+    with db() as c:
+        rows = c.execute("SELECT * FROM watchlist WHERE owner_id = ? ORDER BY id", (key["id"],)).fetchall()
+    hits = []
+    for r in rows:
+        cur = m.get(r["code"])
+        if cur is None:
+            continue
+        reached = cur["rate"] >= r["target"] if r["direction"] == "above" else cur["rate"] <= r["target"]
+        if reached:
+            hits.append({"id": r["id"], "code": r["code"], "current": cur["rate"],
+                         "target": r["target"], "direction": r["direction"], "note": r["note"]})
+    return {"stale": stale, "checked": len(rows), "count": len(hits), "alerts": hits}
+
+
+class HoldingIn(BaseModel):
+    amount: float = Field(gt=0, description="Скільки одиниць валюти у вас є")
+
+
+CODE_PATH = Path(pattern=r"^[A-Za-z]{3}$", description="Код валюти, наприклад USD")
+
+
+@api.get("/portfolio", summary="Мій портфель: валюти та суми")
+def list_portfolio(key=Depends(require_key)):
+    with db() as c:
+        rows = c.execute("SELECT code, amount FROM holdings WHERE owner_id = ? ORDER BY code", (key["id"],)).fetchall()
+    return [{"code": r["code"], "amount": r["amount"]} for r in rows]
+
+
+@api.put("/portfolio/{code}", summary="Встановити суму валюти в портфелі (створює або оновлює)")
+def set_holding(item: HoldingIn, code: str = CODE_PATH, key=Depends(require_key)):
+    code = code.upper()
+    if code != "UAH":
+        find_rate(code)  # 404, якщо такої валюти немає
+    with db() as c:
+        c.execute(
+            "INSERT INTO holdings (owner_id, code, amount) VALUES (?,?,?) "
+            "ON CONFLICT(owner_id, code) DO UPDATE SET amount = excluded.amount",
+            (key["id"], code, item.amount),
+        )
+    return {"code": code, "amount": item.amount}
+
+
+@api.delete("/portfolio/{code}", summary="Прибрати валюту з портфеля")
+def delete_holding(code: str = CODE_PATH, key=Depends(require_key)):
+    with db() as c:
+        n = c.execute("DELETE FROM holdings WHERE owner_id = ? AND code = ?",
+                      (key["id"], code.upper())).rowcount
+    if not n:
+        raise HTTPException(404, "У портфелі немає такої валюти")
+    return {"deleted": code.upper()}
+
+
+@api.get("/portfolio/value", summary="Вартість портфеля в гривнях і частка кожної валюти")
+def portfolio_value(key=Depends(require_key)):
+    m, stale = rate_map()
+    with db() as c:
+        rows = c.execute("SELECT code, amount FROM holdings WHERE owner_id = ?", (key["id"],)).fetchall()
+    items = []
+    for r in rows:
+        rate = 1.0 if r["code"] == "UAH" else m.get(r["code"], {}).get("rate")
+        if rate is None:
+            continue
+        items.append({"code": r["code"], "amount": r["amount"], "rate": rate,
+                      "value_uah": round(r["amount"] * rate, 2)})
+    total = round(sum(i["value_uah"] for i in items), 2)
+    for i in items:
+        i["share_percent"] = round(i["value_uah"] / total * 100, 2) if total else 0
+    items.sort(key=lambda i: i["value_uah"], reverse=True)
+    return {"stale": stale, "total_uah": total, "items": items}
+
+
+@api.get("/me/usage", summary="Мої запити за 24 години, згруповані за ендпоінтами")
+def my_usage(key=Depends(require_key)):
+    since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
+    with db() as c:
+        rows = c.execute(
+            "SELECT method, path, status, COUNT(*) AS n FROM request_log "
+            "WHERE key_name = ? AND ts >= ? GROUP BY method, path, status ORDER BY n DESC LIMIT 50",
+            (key["name"], since),
+        ).fetchall()
+    return {"since": since, "usage": [{"method": r["method"], "path": r["path"],
+                                       "status": r["status"], "count": r["n"]} for r in rows]}
 
 
 app.include_router(api)

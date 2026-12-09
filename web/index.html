@@ -35,6 +35,20 @@
   .msg { margin: .75rem 0 0; min-height: 1.4em; }
   .msg.err { color: var(--bad); } .msg.ok { color: var(--good); }
   .reached { color: var(--good); font-weight: 600; } .waiting { color: var(--muted); }
+  .tile { cursor: pointer; } .tile:hover { border-color: var(--accent); }
+  .tile.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .alert { background: #e6f3ee; border: 1px solid var(--good); color: var(--good); border-radius: 6px; padding: .6rem 1rem; margin-top: .75rem; font-weight: 600; }
+  .stats { display: flex; gap: 1.25rem; flex-wrap: wrap; margin-top: .5rem; }
+  .stats div span { display: block; color: var(--muted); font-size: .85rem; }
+  .up { color: var(--good); } .down { color: var(--bad); }
+  svg.spark { width: 100%; height: 140px; display: block; }
+  .chartHead b { font-size: 2rem; } .chartHead .delta { margin-left: .5rem; font-weight: 600; }
+  .pills { display: flex; gap: .4rem; flex-wrap: wrap; margin: .5rem 0; align-items: center; }
+  .pills button { background: #fff; color: var(--ink); border-color: var(--line); border-radius: 999px; padding: .25rem .8rem; }
+  .pills button.on { background: #dce8f6; color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .pair { display: flex; gap: .4rem; align-items: center; margin-left: auto; }
+  .pair input { width: 4rem; text-transform: uppercase; }
+  svg.chart { width: 100%; height: auto; display: block; touch-action: none; }
   .scroll { overflow-x: auto; max-height: 340px; overflow-y: auto; }
 </style>
 </head>
@@ -50,7 +64,26 @@
   </div>
   <p class="msg" id="msg" role="status"></p>
 
+  <div class="alert" id="alertBox" hidden></div>
+
   <div class="strip" id="strip"></div>
+
+  <h2>Динаміка курсу</h2>
+  <section>
+    <div class="chartHead"><span class="muted" id="chartSub">Оберіть валюту: натисніть на плитку зверху або введіть пару.</span><div id="chartTitle"></div></div>
+    <div class="pills" id="pills">
+      <button data-days="7">1 тиж</button><button data-days="30" class="on">1 міс</button>
+      <button data-days="90">3 міс</button><button data-days="365">1 рік</button>
+      <span class="pair">
+        <input id="pCode" value="USD" maxlength="3" aria-label="Базова валюта">
+        <span>до</span>
+        <input id="pVs" value="UAH" maxlength="3" aria-label="Валюта, у якій виражаємо">
+        <button id="pairBtn">Показати</button>
+      </span>
+    </div>
+    <svg class="chart" id="chart" viewBox="0 0 640 260" role="img" aria-label="Графік курсу"></svg>
+    <div class="stats" id="statsBox"></div>
+  </section>
 
   <h2>Конвертер</h2>
   <section>
@@ -62,6 +95,20 @@
       <button id="convertBtn">Конвертувати</button>
       <strong class="num" id="convOut"></strong>
     </div>
+  </section>
+
+  <h2>Мій портфель</h2>
+  <section>
+    <div class="row">
+      <input id="hCode" placeholder="USD" size="4" maxlength="3" aria-label="Код валюти">
+      <input id="hAmount" type="number" min="0" step="any" placeholder="Кількість" style="width:9rem" aria-label="Кількість">
+      <button id="holdBtn">Зберегти</button>
+      <strong class="num" id="totalOut"></strong>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Валюта</th><th class="r">Кількість</th><th class="r">Курс</th><th class="r">Вартість, ₴</th><th class="r">Частка</th><th></th></tr></thead>
+      <tbody id="holdBody"><tr><td colspan="6" class="muted">Портфель порожній. Додайте валюту вище.</td></tr></tbody>
+    </table></div>
   </section>
 
   <h2>Мій список відстеження</h2>
@@ -126,6 +173,8 @@ async function loadRates() {
     if (!r) continue;
     const t = document.createElement("div");
     t.className = "tile";
+    t.dataset.code = code;
+    t.onclick = () => guard(() => showDynamics(code, "UAH"));
     t.innerHTML = `<span class="muted">${code}</span><b class="num">${r.rate.toFixed(2)}</b><span class="muted">${r.date}</span>`;
     $("strip").appendChild(t);
   }
@@ -169,12 +218,145 @@ async function loadWatch() {
   }
 }
 
+
+const chartState = { code: "USD", vs: "UAH", days: 30 };
+const SVGNS = "http://www.w3.org/2000/svg";
+
+function fmt(v) {
+  return v.toLocaleString("uk-UA", { minimumFractionDigits: v < 10 ? 4 : 2, maximumFractionDigits: v < 10 ? 4 : 2 });
+}
+
+function el(tag, attrs, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function drawChart(series, trend) {
+  const svg = $("chart");
+  svg.innerHTML = "";
+  const W = 640, H = 260, L = 56, R = 12, T = 12, B = 30;
+  const vals = series.map((p) => p.rate);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = (hi - lo || hi * 0.01 || 1) * 0.12;
+  lo -= pad; hi += pad;
+  const X = (i) => L + (series.length === 1 ? 0 : (i / (series.length - 1)) * (W - L - R));
+  const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  const color = trend === "down" ? "#b3402a" : "#1f7a5a";
+
+  const defs = el("defs", {});
+  const grad = el("linearGradient", { id: "fillGrad", x1: 0, y1: 0, x2: 0, y2: 1 });
+  grad.append(el("stop", { offset: "0%", "stop-color": color, "stop-opacity": 0.28 }),
+              el("stop", { offset: "100%", "stop-color": color, "stop-opacity": 0 }));
+  defs.appendChild(grad); svg.appendChild(defs);
+
+  for (let i = 0; i <= 4; i++) {                       // горизонтальні лінії й підписи осі Y
+    const v = lo + ((hi - lo) * i) / 4, y = Y(v);
+    svg.appendChild(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: "#d5dce3", "stroke-width": 1 }));
+    svg.appendChild(el("text", { x: L - 6, y: y + 4, "text-anchor": "end", "font-size": 11, fill: "#5d6b79" }, fmt(v)));
+  }
+  const ticks = Math.min(4, series.length);            // підписи осі X (дати)
+  for (let t = 0; t < ticks; t++) {
+    const i = ticks === 1 ? 0 : Math.round((t / (ticks - 1)) * (series.length - 1));
+    svg.appendChild(el("text", { x: X(i), y: H - 8, "text-anchor": t === 0 ? "start" : t === ticks - 1 ? "end" : "middle",
+                                 "font-size": 11, fill: "#5d6b79" }, series[i].date.slice(0, 5)));
+  }
+  const pts = series.map((p, i) => `${X(i).toFixed(1)},${Y(p.rate).toFixed(1)}`);
+  svg.appendChild(el("polygon", { points: `${X(0)},${H - B} ${pts.join(" ")} ${X(series.length - 1)},${H - B}`, fill: "url(#fillGrad)" }));
+  svg.appendChild(el("polyline", { points: pts.join(" "), fill: "none", stroke: color, "stroke-width": 2.5, "stroke-linejoin": "round" }));
+
+  const last = series.length - 1;                      // крапка на останньому значенні
+  svg.appendChild(el("circle", { cx: X(last), cy: Y(series[last].rate), r: 4.5, fill: color }));
+
+  const guide = el("line", { y1: T, y2: H - B, stroke: "#5d6b79", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" });
+  const dot = el("circle", { r: 5, fill: "#fff", stroke: color, "stroke-width": 2.5, visibility: "hidden" });
+  const tip = el("text", { x: L + 8, y: T + 14, "font-size": 12, "font-weight": 600, fill: "#1b2733" }, "");
+  svg.append(guide, dot, tip);
+  const hit = el("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent" });
+  svg.appendChild(hit);
+
+  const move = (ev) => {                               // підказка при наведенні
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * W;
+    const i = Math.max(0, Math.min(last, Math.round(((px - L) / (W - L - R)) * last)));
+    guide.setAttribute("x1", X(i)); guide.setAttribute("x2", X(i)); guide.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", X(i)); dot.setAttribute("cy", Y(series[i].rate)); dot.setAttribute("visibility", "visible");
+    tip.textContent = `${series[i].date}: ${fmt(series[i].rate)}`;
+  };
+  hit.addEventListener("pointermove", move);
+  hit.addEventListener("pointerleave", () => { guide.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); tip.textContent = ""; });
+}
+
+async function showDynamics(code, vs) {
+  if (code) chartState.code = code.toUpperCase();
+  if (vs) chartState.vs = vs.toUpperCase();
+  const { code: c, vs: v, days } = chartState;
+  $("pCode").value = c; $("pVs").value = v;
+  document.querySelectorAll(".tile").forEach((t) => t.classList.toggle("active", v === "UAH" && t.dataset.code === c));
+  document.querySelectorAll("#pills button[data-days]").forEach((b) => b.classList.toggle("on", Number(b.dataset.days) === days));
+  const s = await call(`/rates/${c}/stats?days=${days}&vs=${v}`);
+  const cls = s.trend === "up" ? "up" : s.trend === "down" ? "down" : "";
+  const sign = s.change > 0 ? "+" : "";
+  $("chartSub").textContent = `1 ${s.code} дорівнює`;
+  $("chartTitle").className = "chartHead";
+  $("chartTitle").innerHTML = "";
+  const big = document.createElement("b"); big.className = "num"; big.textContent = `${fmt(s.latest)} ${s.vs}`;
+  const delta = document.createElement("span"); delta.className = "delta num " + cls;
+  delta.textContent = `${sign}${s.change_percent}% за ${days} дн.`;
+  $("chartTitle").append(big, delta);
+  drawChart(s.series, s.trend);
+  $("statsBox").innerHTML = "";
+  for (const [label, val] of [["Мінімум", s.min], ["Максимум", s.max], ["Середнє", s.average]]) {
+    const d = document.createElement("div");
+    const l = document.createElement("span"); l.textContent = label;
+    const b = document.createElement("b"); b.className = "num"; b.textContent = fmt(val);
+    d.append(l, b); $("statsBox").appendChild(d);
+  }
+}
+
+async function loadAlerts() {
+  const a = await call("/alerts");
+  const box = $("alertBox");
+  if (!a.count) { box.hidden = true; return; }
+  box.hidden = false;
+  box.textContent = "Досягнуто цілей: " + a.alerts.map((x) => `${x.code} ${x.current} (ціль ${x.target})`).join("; ");
+}
+
+async function loadPortfolio() {
+  const v = await call("/portfolio/value");
+  const tb = $("holdBody");
+  tb.innerHTML = "";
+  $("totalOut").textContent = v.items.length ? `Разом: ${v.total_uah.toLocaleString("uk-UA")} ₴` : "";
+  if (!v.items.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">Портфель порожній. Додайте валюту вище.</td></tr>';
+    return;
+  }
+  for (const it of v.items) {
+    const tr = document.createElement("tr");
+    for (let i = 0; i < 6; i++) tr.appendChild(document.createElement("td"));
+    tr.children[0].textContent = it.code;
+    tr.children[1].textContent = it.amount; tr.children[1].className = "r num";
+    tr.children[2].textContent = it.rate.toFixed(4); tr.children[2].className = "r num";
+    tr.children[3].textContent = it.value_uah.toLocaleString("uk-UA"); tr.children[3].className = "r num";
+    tr.children[4].textContent = it.share_percent + "%"; tr.children[4].className = "r num";
+    const del = document.createElement("button");
+    del.className = "ghost"; del.textContent = "Прибрати";
+    del.onclick = () => guard(async () => { await call("/portfolio/" + it.code, { method: "DELETE" }); await loadPortfolio(); await loadMe(); });
+    tr.children[5].appendChild(del);
+    tb.appendChild(tr);
+  }
+}
+
 async function loadMe() {
   const m = await call("/me");
   $("who").textContent = `Ключ «${m.key_name}»: усього запитів ${m.total_requests}, ще доступно ${m.remaining} з ${m.rate_limit} за ${m.window_seconds} с.`;
 }
 
-async function refreshAll() { await loadRates(); await loadWatch(); await loadMe(); }
+async function refreshAll() {
+  await loadRates(); await loadWatch(); await loadPortfolio(); await loadAlerts();
+  await showDynamics(); await loadMe();
+}
 
 $("saveKey").onclick = () => guard(async () => {
   localStorage.setItem("apikey", $("key").value.trim());
@@ -190,13 +372,26 @@ $("convertBtn").onclick = () => guard(async () => {
   await loadMe();
 });
 
+document.querySelectorAll("#pills button[data-days]").forEach((b) => {
+  b.onclick = () => guard(() => { chartState.days = Number(b.dataset.days); return showDynamics(); });
+});
+$("pairBtn").onclick = () => guard(() => showDynamics($("pCode").value.trim(), $("pVs").value.trim()));
+
+$("holdBtn").onclick = () => guard(async () => {
+  const code = $("hCode").value.trim().toUpperCase();
+  await call("/portfolio/" + code, { method: "PUT", body: JSON.stringify({ amount: parseFloat($("hAmount").value) }) });
+  $("hCode").value = ""; $("hAmount").value = "";
+  say("Портфель оновлено.", "ok");
+  await loadPortfolio(); await loadMe();
+});
+
 $("addBtn").onclick = () => guard(async () => {
   await call("/watchlist", { method: "POST", body: JSON.stringify({
     code: $("wCode").value, direction: $("wDir").value,
     target: parseFloat($("wTarget").value), note: $("wNote").value }) });
   $("wCode").value = ""; $("wTarget").value = ""; $("wNote").value = "";
   say("Додано до списку.", "ok");
-  await loadWatch(); await loadMe();
+  await loadWatch(); await loadAlerts(); await loadMe();
 });
 
 if (localStorage.getItem("apikey")) guard(refreshAll);

@@ -111,3 +111,79 @@ def test_cors_preflight():
         "Access-Control-Request-Headers": "x-api-key"})
     assert r.status_code == 200
     assert "x-api-key" in r.headers["access-control-allow-headers"].lower()
+
+
+# ---------- Нові можливості (версія 1.1.0) ----------
+
+HIST = [
+    {"r030": 840, "txt": "Долар США", "rate": 42.0, "cc": "USD", "exchangedate": "03.12.2026"},
+    {"r030": 840, "txt": "Долар США", "rate": 40.0, "cc": "USD", "exchangedate": "01.12.2026"},
+    {"r030": 840, "txt": "Долар США", "rate": 41.0, "cc": "USD", "exchangedate": "02.12.2026"},
+]
+
+
+def test_stats_computed_from_history(monkeypatch):
+    monkeypatch.setattr(nbu, "_get", lambda url, ttl=nbu.TTL: (HIST, False))
+    s = client.get("/rates/usd/stats?days=7", headers=H).json()
+    assert (s["min"], s["max"], s["average"]) == (40.0, 42.0, 41.0)
+    assert s["change"] == 2.0 and s["change_percent"] == 5.0 and s["trend"] == "up"
+    assert [p["date"] for p in s["series"]] == ["01.12.2026", "02.12.2026", "03.12.2026"]
+
+
+def test_convert_multi():
+    r = client.get("/convert/multi?from=USD&to=EUR,UAH&amount=100", headers=H).json()
+    assert r["results"] == {"EUR": 80.0, "UAH": 4000.0}
+    assert client.get("/convert/multi?from=USD&to=XXX&amount=1", headers=H).status_code == 404
+
+
+def test_alerts_only_reached_items():
+    client.post("/watchlist", json={"code": "USD", "target": 39, "direction": "above"}, headers=H)
+    client.post("/watchlist", json={"code": "EUR", "target": 70, "direction": "above"}, headers=H)
+    a = client.get("/alerts", headers=H).json()
+    codes = [x["code"] for x in a["alerts"]]
+    assert "USD" in codes and "EUR" not in codes
+
+
+def test_portfolio_upsert_value_and_delete():
+    k = {"X-API-Key": KEY2}
+    assert client.put("/portfolio/usd", json={"amount": 10}, headers=k).status_code == 200
+    assert client.put("/portfolio/usd", json={"amount": 20}, headers=k).json()["amount"] == 20  # оновлення
+    client.put("/portfolio/eur", json={"amount": 10}, headers=k)
+    assert len(client.get("/portfolio", headers=k).json()) == 2
+    v = client.get("/portfolio/value", headers=k).json()
+    assert v["total_uah"] == 20 * 40 + 10 * 50
+    assert v["items"][0]["code"] == "USD" and v["items"][0]["share_percent"] == round(800 / 1300 * 100, 2)
+    assert client.get("/portfolio", headers=H).json() == []          # чужий портфель не видно
+    assert client.delete("/portfolio/usd", headers=k).status_code == 200
+    assert client.delete("/portfolio/usd", headers=k).status_code == 404
+    assert client.put("/portfolio/xxx", json={"amount": 1}, headers=k).status_code == 404
+    assert client.put("/portfolio/usd", json={"amount": -5}, headers=k).status_code == 422
+
+
+def test_rate_limit_headers_present():
+    r = client.get("/rates", headers=H)
+    assert r.headers["x-ratelimit-limit"] == str(security.RATE_LIMIT)
+    first = int(r.headers["x-ratelimit-remaining"])
+    second = int(client.get("/rates", headers=H).headers["x-ratelimit-remaining"])
+    assert second == first - 1
+
+
+def test_my_usage_groups_requests():
+    client.get("/rates", headers=H)
+    u = client.get("/me/usage", headers=H).json()["usage"]
+    assert any(x["path"] == "/rates" and x["count"] >= 1 for x in u)
+
+
+def test_stats_currency_pair(monkeypatch):
+    def fake(url, ttl=nbu.TTL):
+        if "valcode=usd" in url:
+            return [{"txt": "", "rate": 40.0, "cc": "USD", "exchangedate": "01.12.2026"},
+                    {"txt": "", "rate": 44.0, "cc": "USD", "exchangedate": "02.12.2026"}], False
+        return [{"txt": "", "rate": 50.0, "cc": "EUR", "exchangedate": "01.12.2026"},
+                {"txt": "", "rate": 55.0, "cc": "EUR", "exchangedate": "02.12.2026"}], False
+    monkeypatch.setattr(nbu, "_get", fake)
+    s = client.get("/rates/usd/stats?days=30&vs=eur", headers=H).json()
+    assert s["vs"] == "EUR"
+    assert [p["rate"] for p in s["series"]] == [0.8, 0.8]
+    assert s["trend"] == "flat"
+    assert client.get("/rates/usd/stats?days=365", headers=H).status_code in (200, 404)
