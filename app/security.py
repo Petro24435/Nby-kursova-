@@ -5,7 +5,7 @@ import threading
 import time
 from collections import defaultdict, deque
 
-from fastapi import Header, HTTPException, Request
+from fastapi import Header, HTTPException, Request, Response
 
 from .db import db
 
@@ -30,7 +30,7 @@ def remaining(key_id):
         return max(0, RATE_LIMIT - len(q))
 
 
-def require_key(request: Request, x_api_key: str | None = Header(default=None)):
+def require_key(request: Request, response: Response, x_api_key: str | None = Header(default=None)):
     """Залежність FastAPI: підключається до всіх неслужбових ендпоінтів."""
     if not x_api_key:
         raise HTTPException(401, "Потрібен ключ API в заголовку X-API-Key")
@@ -59,5 +59,10 @@ def require_key(request: Request, x_api_key: str | None = Header(default=None)):
                 headers={"Retry-After": str(retry)},
             )
         q.append(now)
+        left = RATE_LIMIT - len(q)
+
+    # Клієнт бачить свій залишок у кожній відповіді
+    response.headers["X-RateLimit-Limit"] = str(RATE_LIMIT)
+    response.headers["X-RateLimit-Remaining"] = str(left)
 
     return {"id": row["id"], "name": row["name"]}

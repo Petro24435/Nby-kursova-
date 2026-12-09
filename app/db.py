@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS watchlist (
     note       TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS holdings (
+    owner_id INTEGER NOT NULL REFERENCES api_keys(id),
+    code     TEXT NOT NULL,
+    amount   REAL NOT NULL,
+    PRIMARY KEY (owner_id, code)       -- одна валюта на ключ, повторний PUT оновлює суму
+);
 CREATE TABLE IF NOT EXISTS request_log (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     ts       TEXT NOT NULL,
